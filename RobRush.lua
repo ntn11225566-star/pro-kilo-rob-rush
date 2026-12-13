@@ -198,6 +198,15 @@ local function w2s(pos)
     return Vector2.new(sp.X, sp.Y), on and sp.Z > 0
 end
 
+-- off-screen safe variant: WorldToScreenPoint keeps usable coordinates even
+-- when the point sits outside the viewport, which is what an FOV check wants
+local function w2sRaw(pos)
+    local cam = workspace.CurrentCamera
+    if not cam then return Vector2.zero, false end
+    local sp, on = cam:WorldToScreenPoint(pos)
+    return Vector2.new(sp.X, sp.Y), sp.Z > 0
+end
+
 local function fmtMoney(n)
     n = math.floor(tonumber(n) or 0)
     if n >= 1e9 then return string.format("%.1fB", n / 1e9) end
@@ -1409,15 +1418,20 @@ local fovCircle = nil
 
 local function refreshChars()
     local list, seen = {}, {}
+    local rej = { notModel = 0, noHum = 0, dead = 0, noPart = 0, self_ = 0 }
     local function add(m, plr)
-        if not m or seen[m] or m == LP.Character then return end
-        if not m:IsDescendantOf(workspace) then return end
-        local hum = m:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then return end
+        if not m or seen[m] then return end
+        if m == LP.Character or plr == LP then rej.self_ = rej.self_ + 1; return end
+        if not m:IsA("Model") then rej.notModel = rej.notModel + 1; return end
+        if not m:IsDescendantOf(workspace) then rej.notModel = rej.notModel + 1; return end
+        local hum = m:FindFirstChildWhichIsA("Humanoid")
+        if not hum then rej.noHum = rej.noHum + 1; return end
         local st = m:GetAttribute("RRState")
-        if st == "Dead" then return end
-        if not (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head")) then return end
-        if plr == LP then return end
+        if st == "Dead" or hum.Health <= 0 then rej.dead = rej.dead + 1; return end
+        if not (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head")) then
+            rej.noPart = rej.noPart + 1
+            return
+        end
         seen[m] = true
         list[#list + 1] = { char = m, hum = hum, plr = plr }
     end
@@ -1426,10 +1440,23 @@ local function refreshChars()
     end
     for _, tag in ipairs({ "RRCharacter", "RRAimAssistTarget" }) do
         for _, m in ipairs(CS:GetTagged(tag)) do
-            if typeof(m) == "Instance" and m:IsA("Model") then
-                add(m, Players:GetPlayerFromCharacter(m))
+            add(m, Players:GetPlayerFromCharacter(m))
+        end
+    end
+    -- tags are unreliable on some servers: sweep workspace, including one
+    -- level of folders (character containers)
+    for _, m in ipairs(workspace:GetChildren()) do
+        if m:IsA("Model") then
+            add(m, Players:GetPlayerFromCharacter(m))
+        elseif m:IsA("Folder") then
+            for _, c in ipairs(m:GetChildren()) do
+                if c:IsA("Model") then add(c, Players:GetPlayerFromCharacter(c)) end
             end
         end
+    end
+    if S.saDebug and #list ~= #chars then
+        saLog("tracked %d chars (rejected: %d no-humanoid, %d dead, %d no-part)",
+            #list, rej.noHum, rej.dead, rej.noPart)
     end
     chars = list
 end
@@ -1472,7 +1499,28 @@ function applyGunMods()
             if gfOrig.bodyKick then GunFeel.bodyKick = gfOrig.bodyKick; gfOrig.bodyKick = nil end
         end
 
-        -- spread is handled by the shot hook below (it owns computeShot)
+        -- spread: flatten the pellet pattern to a single direction
+        if S.noSpread then
+            if not gfOrig.noSpreadShot then
+                gfOrig.noSpreadShot = GunFeel.computeShot
+                GunFeel.computeShot = function(...)
+                    local r = gfOrig.noSpreadShot(...)
+                    if type(r) == "table" then
+                        r.spreadX = 0
+                        r.spreadY = 0
+                        if r.pellets then
+                            for i = 1, #r.pellets do r.pellets[i] = r.dir end
+                        end
+                    end
+                    return r
+                end
+            end
+        elseif gfOrig.noSpreadShot then
+            if GunFeel.computeShot ~= gfOrig.noSpreadShot then
+                GunFeel.computeShot = gfOrig.noSpreadShot
+            end
+            gfOrig.noSpreadShot = nil
+        end
     end
 
     if WeaponCfg then
@@ -2145,62 +2193,78 @@ local function getTarget()
     local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
     local eye = cam.CFrame.Position
     local myChar = LP.Character
-    local needVis = S.saVisible ~= false
 
-    local cands = {}
     local nTracked, nFiltered = #chars, 0
-    for _, e in ipairs(chars) do
-        if passTarget(e) then
-            nFiltered = nFiltered + 1
-            local part = resolvePart(e.char, S.saPart, eye, myChar, false)
-            if part then
-                local dist = (part.Position - eye).Magnitude
-                if dist <= S.saDist then
-                    local sp, on = w2s(part.Position)
-                    if on then
-                        local d = (sp - center).Magnitude
-                        if d <= S.saFov then
-                            local standing = e.char:GetAttribute("RRCrouch") ~= true
-                            cands[#cands + 1] = {
-                                e = e,
-                                score = d + ((S.saStand and not standing) and 2000 or 0) + dist * 0.05,
-                            }
+
+    local function pick(needVis)
+        local cands = {}
+        for _, e in ipairs(chars) do
+            if passTarget(e) then
+                local part = resolvePart(e.char, S.saPart, eye, myChar, false)
+                if part then
+                    local dist = (part.Position - eye).Magnitude
+                    if dist <= S.saDist then
+                        local sp, on = w2sRaw(part.Position)
+                        if on then
+                            local d = (sp - center).Magnitude
+                            if d <= S.saFov then
+                                local standing = e.char:GetAttribute("RRCrouch") ~= true
+                                cands[#cands + 1] = {
+                                    e = e,
+                                    score = d + ((S.saStand and not standing) and 2000 or 0) + dist * 0.05,
+                                }
+                            end
                         end
                     end
                 end
             end
         end
-    end
 
-    table.sort(cands, function(a, b) return a.score < b.score end)
-    local limit = math.min(#cands, 8)
-    for i = 1, limit do
-        local e = cands[i].e
-        local part = resolvePart(e.char, S.saPart, eye, myChar, needVis)
-        if part then
-            tc.tgt = {
-                part = part,
-                char = e.char,
-                plr = e.plr,
-                pos = part.Position,
-                dist = (part.Position - eye).Magnitude,
-            }
-            return tc.tgt
+        table.sort(cands, function(a, b) return a.score < b.score end)
+        local limit = math.min(#cands, 8)
+        for i = 1, limit do
+            local e = cands[i].e
+            local part = resolvePart(e.char, S.saPart, eye, myChar, needVis)
+            if part then
+                return {
+                    part = part,
+                    char = e.char,
+                    plr = e.plr,
+                    pos = part.Position,
+                    dist = (part.Position - eye).Magnitude,
+                }, #cands
+            end
         end
+        return nil, #cands
     end
 
-    if S.saDebug then
-        saLog("no target: %d tracked, %d pass filter, %d in fov/distance%s",
-            nTracked, nFiltered, #cands, needVis and ", none visible" or "")
+    for _, e in ipairs(chars) do
+        if passTarget(e) then nFiltered = nFiltered + 1 end
     end
-    return nil
+
+    local needVis = S.saVisible ~= false
+    local t, nCands = pick(needVis)
+    if not t and needVis then
+        -- nothing with clear line of sight: fall back to the nearest candidate
+        -- anyway, the pellet ray handles the geometry
+        t, nCands = pick(false)
+    end
+    tc.tgt = t
+
+    if S.saDebug and not t then
+        saLog("no target: %d tracked, %d pass filter, %d in fov/distance", nTracked, nFiltered, nCands or 0)
+    end
+    return t
 end
 
 --=============================================================
--- silent aim: steer the shot itself, not the payload
--- computeShot derives the pellet direction from the camera CFrame, so
--- swapping that argument makes the game cast its own real pellets at the
--- target: untouched origin, real hit parts, server sees a normal shot
+-- silent aim
+-- GunFeel.castPellet is the single funnel every pellet goes through:
+--   local at = shot.origin + dir * shot.start
+--   return cast(at, dir * shot.range, shot.params), at
+-- redirecting that ray makes the game itself report the target part and the
+-- target's real position in the payload, so origin stays genuine and the
+-- server sees an ordinary hit
 --=============================================================
 local function patchShoot(args, t)
     if type(args[3]) == "table" then
@@ -2235,42 +2299,61 @@ local function shotHitsTarget(args, t)
 end
 
 local shotHook = nil
+local saSawShot = false
 
 local function installSilentAim()
     if shotHook then return end
     if not GunFeel then
+        GunFeel = safeRequire(wfc(RRW, "GunFeel", 0))
+    end
+    if not GunFeel then
         saLog("GunFeel not loaded - silent aim unavailable")
         return
     end
-    if type(GunFeel.computeShot) ~= "function" then
-        saLog("computeShot missing - silent aim unavailable")
+    if type(GunFeel.castPellet) ~= "function" then
+        saLog("castPellet missing - silent aim unavailable")
         return
     end
-    if not gfOrig.computeShot then gfOrig.computeShot = GunFeel.computeShot end
-    local base = gfOrig.computeShot
+    if not gfOrig.castPellet then gfOrig.castPellet = GunFeel.castPellet end
+    local base = gfOrig.castPellet
 
-    shotHook = function(weapon, shoulder, crouch, camCF, aimed, filter)
-        if S.sa and typeof(camCF) == "CFrame" then
+    shotHook = function(shot, dir)
+        if S.sa and type(shot) == "table" and typeof(dir) == "Vector3" and shot.params then
             local t = getTarget()
             if t then
-                local delta = t.pos - camCF.Position
-                if delta.Magnitude >= 0.5 and Vector3.new(delta.X, 0, delta.Z).Magnitude >= 0.01 then
-                    saLog("aim %s.%s (%.0f studs)", t.char.Name, t.part.Name, delta.Magnitude)
-                    camCF = CFrame.lookAt(camCF.Position, t.pos)
+                local origin = shot.origin + dir * shot.start
+                local delta = t.pos - origin
+                if delta.Magnitude > 0.5 then
+                    local ray = delta.Unit * shot.range
+                    local hit = workspace:Raycast(origin, ray, shot.params)
+                    -- glass does not stop bullets in this game; walk past it
+                    local guard = 0
+                    while hit and guard < 4 and isGlass(hit.Instance) do
+                        guard = guard + 1
+                        local extra = RaycastParams.new()
+                        extra.FilterType = shot.params.FilterType
+                        extra.RespectCanCollide = shot.params.RespectCanCollide
+                        extra.CollisionGroup = shot.params.CollisionGroup
+                        local list = table.clone(shot.params.FilterDescendantsInstances)
+                        list[#list + 1] = hit.Instance
+                        extra.FilterDescendantsInstances = list
+                        hit = workspace:Raycast(origin, ray, extra)
+                    end
+                    if hit and hit.Instance and hit.Instance:IsDescendantOf(t.char) then
+                        saLog("aim %s.%s (%.0f studs)", t.char.Name, hit.Instance.Name, delta.Magnitude)
+                        return hit, origin
+                    end
+                    saLog("aim blocked for %s.%s", t.char.Name, t.part.Name)
                 end
+            elseif S.saDebug then
+                saLog("pellet cast, no target")
             end
         end
-
-        local r = base(weapon, shoulder, crouch, camCF, aimed, filter)
-        if S.noSpread and type(r) == "table" then
-            r.spreadX = 0
-            r.spreadY = 0
-        end
-        return r
+        return base(shot, dir)
     end
 
-    GunFeel.computeShot = shotHook
-    saLog("shot hook installed")
+    GunFeel.castPellet = shotHook
+    saLog("castPellet hook installed")
 end
 
 --=============================================================
@@ -2305,13 +2388,14 @@ local function initHooks()
                             saLog("shoot payload -> no instance")
                         end
                     end
-                    -- the direction is already steered upstream; only force the
-                    -- hit positions through geometry when visibility is waived
-                    if S.sa and not S.saVisible then
+                    -- the direction is already steered upstream; if the real
+                    -- pellets still did not land on the target (wall, glass,
+                    -- geometry) force the payload onto it
+                    if S.sa then
                         local t = getTarget()
                         if t and not shotHitsTarget(args, t) then
                             patchShoot(args, t)
-                            saLog("wallbang patch -> %s.%s", t.char.Name, t.part.Name)
+                            saLog("payload patch -> %s.%s", t.char.Name, t.part.Name)
                             return HOOKOLD(self, table.unpack(args, 1, 5))
                         end
                     end
@@ -2845,8 +2929,8 @@ track(Run.Heartbeat:Connect(function(dt)
         if GunFeel then
             if not shotHook then
                 pcall(installSilentAim)
-            elseif GunFeel.computeShot ~= shotHook then
-                GunFeel.computeShot = shotHook
+            elseif GunFeel.castPellet ~= shotHook then
+                GunFeel.castPellet = shotHook
             end
         end
         if S.rainbow or S.richYellow then updateRich() end
