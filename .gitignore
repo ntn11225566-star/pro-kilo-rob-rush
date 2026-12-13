@@ -1,0 +1,5 @@
+*.rbxlx
+*.rbxl
+*.rbxm
+SS/
+node_modules/
