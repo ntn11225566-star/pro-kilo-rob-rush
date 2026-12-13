@@ -339,6 +339,15 @@ local function track(conn)
     return conn
 end
 
+local function saLog(msg, ...)
+    if not S.saDebug then return end
+    if select("#", ...) > 0 then
+        local ok, s = pcall(string.format, msg, ...)
+        msg = ok and s or msg
+    end
+    pcall(function() print("[ProKilo SA] " .. tostring(msg)) end)
+end
+
 --=============================================================
 -- rayfield
 --=============================================================
@@ -1463,18 +1472,7 @@ function applyGunMods()
             if gfOrig.bodyKick then GunFeel.bodyKick = gfOrig.bodyKick; gfOrig.bodyKick = nil end
         end
 
-        -- spread
-        if not gfOrig.computeShot then
-            gfOrig.computeShot = GunFeel.computeShot
-            GunFeel.computeShot = function(...)
-                local r = gfOrig.computeShot(...)
-                if S.noSpread and type(r) == "table" then
-                    r.spreadX = 0
-                    r.spreadY = 0
-                end
-                return r
-            end
-        end
+        -- spread is handled by the shot hook below (it owns computeShot)
     end
 
     if WeaponCfg then
@@ -2150,8 +2148,10 @@ local function getTarget()
     local needVis = S.saVisible ~= false
 
     local cands = {}
+    local nTracked, nFiltered = #chars, 0
     for _, e in ipairs(chars) do
         if passTarget(e) then
+            nFiltered = nFiltered + 1
             local part = resolvePart(e.char, S.saPart, eye, myChar, false)
             if part then
                 local dist = (part.Position - eye).Magnitude
@@ -2188,26 +2188,20 @@ local function getTarget()
             return tc.tgt
         end
     end
+
+    if S.saDebug then
+        saLog("no target: %d tracked, %d pass filter, %d in fov/distance%s",
+            nTracked, nFiltered, #cands, needVis and ", none visible" or "")
+    end
     return nil
 end
 
 --=============================================================
--- silent aim: retarget the pellet casts themselves
--- the game fires Combat:FireServer("shoot", origin, hits, parts, cars)
--- so redirecting the cast gives a payload that is already consistent
--- (real hit positions, real part instances, full pellet count)
+-- silent aim: steer the shot itself, not the payload
+-- computeShot derives the pellet direction from the camera CFrame, so
+-- swapping that argument makes the game cast its own real pellets at the
+-- target: untouched origin, real hit parts, server sees a normal shot
 --=============================================================
-local saShot = nil
-
-local function saLog(msg, ...)
-    if not S.saDebug then return end
-    if select("#", ...) > 0 then
-        local ok, s = pcall(string.format, msg, ...)
-        msg = ok and s or msg
-    end
-    pcall(function() print("[ProKilo SA] " .. msg) end)
-end
-
 local function patchShoot(args, t)
     if type(args[3]) == "table" then
         local n = #args[3]
@@ -2224,61 +2218,59 @@ local function patchShoot(args, t)
     end
 end
 
-local function isTargetHit(res, t)
-    if not res or not res.Instance then return false end
-    return res.Instance == t.part or res.Instance:IsDescendantOf(t.char)
+local function ownPart(inst, t)
+    return typeof(inst) == "Instance" and (inst == t.part or inst:IsDescendantOf(t.char))
 end
 
-local function installSilentAim()
-    if not GunFeel or type(GunFeel.castPellet) ~= "function" or type(GunFeel.cast) ~= "function" then return end
-    if gfOrig.castPellet then return end
-    gfOrig.castPellet = GunFeel.castPellet
-
-    GunFeel.castPellet = function(shot, dir)
-        local orig = gfOrig.castPellet
-        if not S.sa or type(shot) ~= "table" or type(shot.origin) ~= "Vector3" then
-            return orig(shot, dir)
+local function shotHitsTarget(args, t)
+    local inst = args[4]
+    if type(inst) == "table" then
+        for i = 1, #inst do
+            if ownPart(inst[i], t) then return true end
         end
-
-        local t = getTarget()
-        if not t then
-            if saShot and saShot.shot ~= shot then saShot = nil end
-            return orig(shot, dir)
-        end
-
-        local delta = t.pos - shot.origin
-        local dist = delta.Magnitude
-        if dist < 0.5 then return orig(shot, dir) end
-
-        -- per-shot tally: a shotgun fires one cast per pellet with the same
-        -- shot table, so keep counts keyed on that table instead of last-write
-        local tally = saShot
-        if not tally or tally.shot ~= shot then
-            tally = { shot = shot, tgt = t, hit = 0, miss = 0 }
-            saShot = tally
-        end
-        tally.tgt = t
-
-        local aim = delta.Unit
-        local start = tonumber(shot.start) or 0
-        local range = shot.range or 500
-        local pelletOrigin = shot.origin + aim * math.min(start, dist * 0.45)
-
-        local ok, res = pcall(GunFeel.cast, pelletOrigin, aim * range, shot.params)
-        if ok and res and isGlass(res.Instance) and not res.Instance:IsDescendantOf(t.char) then
-            pcall(function() shot.params:AddToFilter(res.Instance) end)
-            ok, res = pcall(GunFeel.cast, pelletOrigin, aim * range, shot.params)
-        end
-
-        if ok and isTargetHit(res, t) then
-            tally.hit = tally.hit + 1
-            saLog("pellet hit %s.%s (%.0f)", t.char.Name, res.Instance.Name, dist)
-            return res, pelletOrigin
-        end
-        tally.miss = tally.miss + 1
-        saLog("pellet blocked %s by %s", t.char.Name, (res and res.Instance and res.Instance.Name) or "nothing")
-        return orig(shot, dir)
+    elseif ownPart(inst, t) then
+        return true
     end
+    return false
+end
+
+local shotHook = nil
+
+local function installSilentAim()
+    if shotHook then return end
+    if not GunFeel then
+        saLog("GunFeel not loaded - silent aim unavailable")
+        return
+    end
+    if type(GunFeel.computeShot) ~= "function" then
+        saLog("computeShot missing - silent aim unavailable")
+        return
+    end
+    if not gfOrig.computeShot then gfOrig.computeShot = GunFeel.computeShot end
+    local base = gfOrig.computeShot
+
+    shotHook = function(weapon, shoulder, crouch, camCF, aimed, filter)
+        if S.sa and typeof(camCF) == "CFrame" then
+            local t = getTarget()
+            if t then
+                local delta = t.pos - camCF.Position
+                if delta.Magnitude >= 0.5 and Vector3.new(delta.X, 0, delta.Z).Magnitude >= 0.01 then
+                    saLog("aim %s.%s (%.0f studs)", t.char.Name, t.part.Name, delta.Magnitude)
+                    camCF = CFrame.lookAt(camCF.Position, t.pos)
+                end
+            end
+        end
+
+        local r = base(weapon, shoulder, crouch, camCF, aimed, filter)
+        if S.noSpread and type(r) == "table" then
+            r.spreadX = 0
+            r.spreadY = 0
+        end
+        return r
+    end
+
+    GunFeel.computeShot = shotHook
+    saLog("shot hook installed")
 end
 
 --=============================================================
@@ -2299,15 +2291,29 @@ local function initHooks()
                 end
                 local args = { ... }
                 if self == Combat and args[1] == "shoot" then
-                    local info = saShot
-                    saShot = nil
-                    if info then saLog("shot: %d hit / %d blocked", info.hit, info.miss) end
-                    -- a redirected pellet already produced a consistent payload;
-                    -- only rewrite when every pellet was obstructed
-                    if S.sa and info and info.hit == 0 and info.miss > 0 and info.tgt and not S.saVisible then
-                        patchShoot(args, info.tgt)
-                        saLog("wallbang patch -> %s.%s", info.tgt.char.Name, info.tgt.part.Name)
-                        return HOOKOLD(self, table.unpack(args, 1, 5))
+                    if S.saDebug and S.sa then
+                        local a4 = args[4]
+                        if type(a4) == "table" then
+                            local names = {}
+                            for i = 1, #a4 do
+                                names[i] = typeof(a4[i]) == "Instance" and a4[i].Name or "nil"
+                            end
+                            saLog("shoot payload -> %s", table.concat(names, ", "))
+                        elseif typeof(a4) == "Instance" then
+                            saLog("shoot payload -> %s", a4.Name)
+                        else
+                            saLog("shoot payload -> no instance")
+                        end
+                    end
+                    -- the direction is already steered upstream; only force the
+                    -- hit positions through geometry when visibility is waived
+                    if S.sa and not S.saVisible then
+                        local t = getTarget()
+                        if t and not shotHitsTarget(args, t) then
+                            patchShoot(args, t)
+                            saLog("wallbang patch -> %s.%s", t.char.Name, t.part.Name)
+                            return HOOKOLD(self, table.unpack(args, 1, 5))
+                        end
                     end
                 elseif self == CarAction and args[1] == "exit" and S.safeExit then
                     local car = currentCar()
@@ -2333,6 +2339,16 @@ end
 
 initHooks()
 installSilentAim()
+
+--=============================================================
+-- debug: what the server actually accepted
+--=============================================================
+if Combat then
+    track(Combat.OnClientEvent:Connect(function(kind, victim, dmg, pos, hitKind, shooter)
+        if kind ~= "hit" or shooter ~= LP then return end
+        saLog("server hit %s %s dmg=%s at %s", tostring(victim), tostring(hitKind), tostring(dmg), tostring(pos))
+    end))
+end
 
 --=============================================================
 -- auto loot (container events)
@@ -2826,7 +2842,13 @@ track(Run.Heartbeat:Connect(function(dt)
     if now - lastRefresh > 0.4 then
         lastRefresh = now
         refreshChars()
-        if not gfOrig.castPellet then pcall(installSilentAim) end
+        if GunFeel then
+            if not shotHook then
+                pcall(installSilentAim)
+            elseif GunFeel.computeShot ~= shotHook then
+                GunFeel.computeShot = shotHook
+            end
+        end
         if S.rainbow or S.richYellow then updateRich() end
     end
 
@@ -3137,7 +3159,7 @@ function unload()
         for k, fn in pairs(gfOrig) do pcall(function() GunFeel[k] = fn end) end
         for k in pairs(gfOrig) do gfOrig[k] = nil end
     end
-    saShot = nil
+    shotHook = nil
     if WeaponCfg then
         for key, base in pairs(cfgBase) do
             local v = WeaponCfg[key]
