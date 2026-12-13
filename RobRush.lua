@@ -310,6 +310,7 @@ end
 --=============================================================
 local S = {
     sa = false, saPart = "Head", saFov = 150, saDist = 200, saCircle = false, saVisible = true, saStand = true,
+    saDebug = false,
     as = false, asRoles = {}, asDist = 40,
     tPlayers = true, tNPCs = true, tCiv = false,
     noRecoil = false, noShake = false, noSpread = false, rapid = false, fullAuto = false, instantReload = false,
@@ -467,6 +468,11 @@ mkToggle(tabCombat, {
 mkToggle(tabCombat, {
     name = "Standing Targets First", flag = "saStand", value = true,
     callback = function(v) S.saStand = v end,
+})
+
+mkToggle(tabCombat, {
+    name = "Debug (Output Log)", flag = "saDebug", value = false,
+    callback = function(v) S.saDebug = v end,
 })
 
 tabCombat:CreateSection({ name = "Auto Shoot", icon = "globe" })
@@ -1393,18 +1399,26 @@ local highlights = {}
 local fovCircle = nil
 
 local function refreshChars()
-    local list = {}
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP then
-            local c, hum = getChar(plr)
-            if c then list[#list + 1] = { char = c, hum = hum, plr = plr } end
-        end
+    local list, seen = {}, {}
+    local function add(m, plr)
+        if not m or seen[m] or m == LP.Character then return end
+        if not m:IsDescendantOf(workspace) then return end
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return end
+        local st = m:GetAttribute("RRState")
+        if st == "Dead" then return end
+        if not (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head")) then return end
+        if plr == LP then return end
+        seen[m] = true
+        list[#list + 1] = { char = m, hum = hum, plr = plr }
     end
-    for _, m in ipairs(CS:GetTagged("RRCharacter")) do
-        if m:IsA("Model") and not Players:GetPlayerFromCharacter(m) then
-            local hum = m:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health > 0 and m.PrimaryPart then
-                list[#list + 1] = { char = m, hum = hum, plr = nil }
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then add(plr.Character, plr) end
+    end
+    for _, tag in ipairs({ "RRCharacter", "RRAimAssistTarget" }) do
+        for _, m in ipairs(CS:GetTagged(tag)) do
+            if typeof(m) == "Instance" and m:IsA("Model") then
+                add(m, Players:GetPlayerFromCharacter(m))
             end
         end
     end
@@ -2030,32 +2044,82 @@ local AIM_CANDIDATES = {
     Root = { "HumanoidRootPart" },
     Closest = { "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart" },
 }
-
-local function partFor(char, mode)
-    local names = AIM_CANDIDATES[mode] or AIM_CANDIDATES.Head
-    local cam = workspace.CurrentCamera
-    local best, bestD = nil, nil
-    for _, nm in ipairs(names) do
-        local p = char:FindFirstChild(nm)
-        if p then
-            if #names == 1 then return p end
-            local d = (p.Position - cam.CFrame.Position).Magnitude
-            if not bestD or d < bestD then best, bestD = p, d end
-        end
-    end
-    return best
-end
+local AIM_FALLBACK = { "Head", "UpperTorso", "LowerTorso", "Torso", "HumanoidRootPart" }
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 rayParams.IgnoreWater = true
 
+-- glass is decorative in this game: bullets pass through it, so visibility
+-- checks and redirected casts must not stop on it either
+local function isGlass(inst)
+    if not inst then return false end
+    if inst.Material == Enum.Material.Glass then return true end
+    local ok, has = pcall(function() return CS:HasTag(inst, "RRGlass") end)
+    return ok and has == true
+end
+
 local function canSee(from, part, myChar, theirChar)
+    local delta = part.Position - from
+    local dist = delta.Magnitude
+    if dist < 0.01 then return true end
+    local dir = delta.Unit
     local ignore = { theirChar }
     if myChar then ignore[#ignore + 1] = myChar end
-    rayParams.FilterDescendantsInstances = ignore
-    local hit = workspace:Raycast(from, part.Position - from, rayParams)
-    return hit == nil or hit.Instance:IsDescendantOf(theirChar)
+
+    for _ = 1, 5 do
+        rayParams.FilterDescendantsInstances = ignore
+        local hit = workspace:Raycast(from, dir * dist, rayParams)
+        if not hit then return true end
+        if hit.Instance:IsDescendantOf(theirChar) then return true end
+        if not isGlass(hit.Instance) then return false end
+        ignore[#ignore + 1] = hit.Instance
+    end
+    return false
+end
+
+-- resolves a hittable part on the character; when needVis is set it walks
+-- down the fallback list until a part with clear line of sight is found
+local function resolvePart(char, mode, eye, myChar, needVis)
+    local names = AIM_CANDIDATES[mode] or AIM_CANDIDATES.Head
+    local order, seen = {}, {}
+    local function push(nm)
+        if not seen[nm] then
+            seen[nm] = true
+            order[#order + 1] = nm
+        end
+    end
+    for _, nm in ipairs(names) do push(nm) end
+    for _, nm in ipairs(AIM_FALLBACK) do push(nm) end
+
+    local function valid(nm)
+        local p = char:FindFirstChild(nm)
+        if p and p:IsA("BasePart") then return p end
+        return nil
+    end
+
+    if mode == "Closest" then
+        local best, bestD = nil, nil
+        for _, nm in ipairs(order) do
+            local p = valid(nm)
+            if p then
+                local d = (p.Position - eye).Magnitude
+                if not bestD or d < bestD then best, bestD = p, d end
+            end
+        end
+        if best and (not needVis or canSee(eye, best, myChar, char)) then return best end
+        if not needVis then return best end
+    end
+
+    for _, nm in ipairs(order) do
+        local p = valid(nm)
+        if p then
+            if not needVis or canSee(eye, p, myChar, char) then
+                return p
+            end
+        end
+    end
+    return nil
 end
 
 local function passTarget(e)
@@ -2073,20 +2137,22 @@ local tc = { t = 0, tgt = nil }
 
 local function getTarget()
     local now = os.clock()
-    if now - tc.t < 0.03 then return tc.tgt end
+    if now - tc.t < 0.02 then return tc.tgt end
     tc.t = now
     tc.tgt = nil
 
     local cam = workspace.CurrentCamera
     if not cam then return nil end
-    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
     local eye = cam.CFrame.Position
     local myChar = LP.Character
+    local needVis = S.saVisible ~= false
 
-    local best, bestScore = nil, nil
+    local cands = {}
     for _, e in ipairs(chars) do
         if passTarget(e) then
-            local part = partFor(e.char, S.saPart)
+            local part = resolvePart(e.char, S.saPart, eye, myChar, false)
             if part then
                 local dist = (part.Position - eye).Magnitude
                 if dist <= S.saDist then
@@ -2094,22 +2160,125 @@ local function getTarget()
                     if on then
                         local d = (sp - center).Magnitude
                         if d <= S.saFov then
-                            if not S.saVisible or canSee(eye, part, myChar, e.char) then
-                                local standing = e.char:GetAttribute("RRCrouch") ~= true
-                                local score = d + ((S.saStand and not standing) and 2000 or 0) + dist * 0.05
-                                if not bestScore or score < bestScore then
-                                    bestScore = score
-                                    best = { part = part, char = e.char, plr = e.plr, pos = part.Position, dist = dist }
-                                end
-                            end
+                            local standing = e.char:GetAttribute("RRCrouch") ~= true
+                            cands[#cands + 1] = {
+                                e = e,
+                                score = d + ((S.saStand and not standing) and 2000 or 0) + dist * 0.05,
+                            }
                         end
                     end
                 end
             end
         end
     end
-    tc.tgt = best
-    return best
+
+    table.sort(cands, function(a, b) return a.score < b.score end)
+    local limit = math.min(#cands, 8)
+    for i = 1, limit do
+        local e = cands[i].e
+        local part = resolvePart(e.char, S.saPart, eye, myChar, needVis)
+        if part then
+            tc.tgt = {
+                part = part,
+                char = e.char,
+                plr = e.plr,
+                pos = part.Position,
+                dist = (part.Position - eye).Magnitude,
+            }
+            return tc.tgt
+        end
+    end
+    return nil
+end
+
+--=============================================================
+-- silent aim: retarget the pellet casts themselves
+-- the game fires Combat:FireServer("shoot", origin, hits, parts, cars)
+-- so redirecting the cast gives a payload that is already consistent
+-- (real hit positions, real part instances, full pellet count)
+--=============================================================
+local saShot = nil
+
+local function saLog(msg, ...)
+    if not S.saDebug then return end
+    if select("#", ...) > 0 then
+        local ok, s = pcall(string.format, msg, ...)
+        msg = ok and s or msg
+    end
+    pcall(function() print("[ProKilo SA] " .. msg) end)
+end
+
+local function patchShoot(args, t)
+    if type(args[3]) == "table" then
+        local n = #args[3]
+        if n < 1 then return end
+        local pos, parts, cars = table.create(n), table.create(n), table.create(n)
+        for i = 1, n do
+            pos[i] = t.pos
+            parts[i] = t.part
+            cars[i] = false
+        end
+        args[3], args[4], args[5] = pos, parts, cars
+    else
+        args[3], args[4], args[5] = t.pos, t.part, nil
+    end
+end
+
+local function isTargetHit(res, t)
+    if not res or not res.Instance then return false end
+    return res.Instance == t.part or res.Instance:IsDescendantOf(t.char)
+end
+
+local function installSilentAim()
+    if not GunFeel or type(GunFeel.castPellet) ~= "function" or type(GunFeel.cast) ~= "function" then return end
+    if gfOrig.castPellet then return end
+    gfOrig.castPellet = GunFeel.castPellet
+
+    GunFeel.castPellet = function(shot, dir)
+        local orig = gfOrig.castPellet
+        if not S.sa or type(shot) ~= "table" or type(shot.origin) ~= "Vector3" then
+            return orig(shot, dir)
+        end
+
+        local t = getTarget()
+        if not t then
+            if saShot and saShot.shot ~= shot then saShot = nil end
+            return orig(shot, dir)
+        end
+
+        local delta = t.pos - shot.origin
+        local dist = delta.Magnitude
+        if dist < 0.5 then return orig(shot, dir) end
+
+        -- per-shot tally: a shotgun fires one cast per pellet with the same
+        -- shot table, so keep counts keyed on that table instead of last-write
+        local tally = saShot
+        if not tally or tally.shot ~= shot then
+            tally = { shot = shot, tgt = t, hit = 0, miss = 0 }
+            saShot = tally
+        end
+        tally.tgt = t
+
+        local aim = delta.Unit
+        local start = tonumber(shot.start) or 0
+        local range = shot.range or 500
+        local pelletOrigin = shot.origin + aim * math.min(start, dist * 0.45)
+
+        local ok, res = pcall(GunFeel.cast, pelletOrigin, aim * range, shot.params)
+        if ok and res and isGlass(res.Instance) and not res.Instance:IsDescendantOf(t.char) then
+            pcall(function() shot.params:AddToFilter(res.Instance) end)
+            ok, res = pcall(GunFeel.cast, pelletOrigin, aim * range, shot.params)
+        end
+
+        if ok and isTargetHit(res, t) then
+            tally.hit = tally.hit + 1
+            saLog("pellet hit %s.%s (%.0f)", t.char.Name, res.Instance.Name, dist)
+            return res, pelletOrigin
+        end
+        tally.miss = tally.miss + 1
+        saLog("pellet blocked %s by %s", t.char.Name, (res and res.Instance and res.Instance.Name) or "nothing")
+        return orig(shot, dir)
+    end
 end
 
 --=============================================================
@@ -2129,21 +2298,15 @@ local function initHooks()
                     return
                 end
                 local args = { ... }
-                if self == Combat and args[1] == "shoot" and S.sa then
-                    local t = getTarget()
-                    if t then
-                        if type(args[3]) == "table" then
-                            local n = math.max(#args[3], 1)
-                            local new = table.create(n)
-                            for i = 1, n do new[i] = t.pos end
-                            args[3] = new
-                            args[4] = { t.part }
-                            args[5] = nil
-                        else
-                            args[3] = t.pos
-                            args[4] = t.part
-                            args[5] = nil
-                        end
+                if self == Combat and args[1] == "shoot" then
+                    local info = saShot
+                    saShot = nil
+                    if info then saLog("shot: %d hit / %d blocked", info.hit, info.miss) end
+                    -- a redirected pellet already produced a consistent payload;
+                    -- only rewrite when every pellet was obstructed
+                    if S.sa and info and info.hit == 0 and info.miss > 0 and info.tgt and not S.saVisible then
+                        patchShoot(args, info.tgt)
+                        saLog("wallbang patch -> %s.%s", info.tgt.char.Name, info.tgt.part.Name)
                         return HOOKOLD(self, table.unpack(args, 1, 5))
                     end
                 elseif self == CarAction and args[1] == "exit" and S.safeExit then
@@ -2169,6 +2332,7 @@ local function initHooks()
 end
 
 initHooks()
+installSilentAim()
 
 --=============================================================
 -- auto loot (container events)
@@ -2662,6 +2826,7 @@ track(Run.Heartbeat:Connect(function(dt)
     if now - lastRefresh > 0.4 then
         lastRefresh = now
         refreshChars()
+        if not gfOrig.castPellet then pcall(installSilentAim) end
         if S.rainbow or S.richYellow then updateRich() end
     end
 
@@ -2970,7 +3135,9 @@ function unload()
     -- restore gun modules
     if GunFeel then
         for k, fn in pairs(gfOrig) do pcall(function() GunFeel[k] = fn end) end
+        for k in pairs(gfOrig) do gfOrig[k] = nil end
     end
+    saShot = nil
     if WeaponCfg then
         for key, base in pairs(cfgBase) do
             local v = WeaponCfg[key]
